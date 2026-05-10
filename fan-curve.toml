@@ -1,55 +1,84 @@
-# Ryzen Fan Curve Configuration
-# CPU load → max processor state (power throttling)
+# Ryzen Fan Curve Configuration v0.3
+# Temperature → max processor state (power throttling)
 #
 # How it works:
-#   1. Reads CPU utilization via GetSystemTimes (no driver needed)
-#   2. Applies exponential moving average to smooth spikes
-#   3. Looks up the curve below to find target max CPU %
-#   4. Sets PROCTHROTTLEMAX via powercfg (Windows built-in)
-#   5. Lower max CPU % = lower clock = less heat = quieter fan
+#   1. Reads CPU/GPU die temperature via AMD ADL (graphics driver)
+#      - PMLog TEMPERATURE_CPU (sensor 32) — exact CPU die temp
+#      - Falls back to TEMPERATURE_GFX (sensor 28) on some APUs
+#      - Falls back to TEMPERATURE_EDGE (sensor 8) on older GPUs
+#      - If ADL unavailable: uses CPU load as thermal proxy
+#   2. Looks up the curve below to find target max CPU %
+#   3. Sets PROCTHROTTLEMAX via powercfg (Windows built-in)
+#   4. Lower max CPU % = lower clock = less heat = quieter fan
 #
-# No kernel drivers. No security compromises. Pure Windows API.
+# No kernel drivers. No security compromises.
 
-# How often to sample CPU load (seconds)
-poll_interval_secs = 3
+# Temperature control mode:
+#   "temperature" — use AMD ADL sensor readings (recommended)
+#   "load"        — use CPU load as thermal proxy (fallback)
+control_mode = "temperature"
 
-# Minimum throttle change before applying (prevents jitter)
-hysteresis_percent = 5
+# How often to poll temperature / CPU load (seconds)
+poll_interval_secs = 2
 
-# EMA smoothing factor (0.0–1.0)
-# 0.3 ≈ 8-second time constant at 3s poll interval
-# Higher = snappier response, Lower = smoother transitions
+# Minimum throttle change before applying (prevents oscillation)
+hysteresis_percent = 3
+
+# EMA smoothing factor for load proxy mode (0.0–1.0)
+# Higher = snappier, Lower = smoother
 ema_alpha = 0.3
 
-# File logging (also check Windows Event Log)
+# Temperature smoothing: number of consecutive readings to average
+# 1 = no smoothing, 3 = moderate, 5 = heavy
+# Prevents brief spikes from triggering throttle changes
+temp_smoothing = 3
+
+# File logging
 log_enabled = false
 
-# ── Fan Curve ──────────────────────────────────────────────
-# load_percent:   CPU utilization (0–100%)
-# throttle_percent: maximum processor state (5–100%)
+# ── Temperature Fan Curve ──────────────────────────────────
+# temp_c:        Temperature in °C — input
+# throttle_pct:  Maximum processor state % — output
 #
-# Example: at 60% CPU load, max CPU frequency is capped to 70%
+# Strategy for Ryzen 4700U (fan noisy at ~60°C on factory curve):
+#   - Below 55°C: full speed, fan is quiet
+#   - 55–65°C: gentle throttle, keep fan from ramping up
+#   - 65–80°C: moderate throttle, manageable noise
+#   - 85°C+: aggressive throttle
+#   - 90°C: hard safety cap
 
 [[curve]]
-load_percent = 0
-throttle_percent = 100
+temp_c = 40
+throttle_pct = 100
 
 [[curve]]
-load_percent = 20
-throttle_percent = 100
+temp_c = 55
+throttle_pct = 100
 
 [[curve]]
-load_percent = 40
-throttle_percent = 85
+temp_c = 60
+throttle_pct = 95
 
 [[curve]]
-load_percent = 60
-throttle_percent = 70
+temp_c = 65
+throttle_pct = 90
 
 [[curve]]
-load_percent = 80
-throttle_percent = 50
+temp_c = 70
+throttle_pct = 85
 
 [[curve]]
-load_percent = 95
-throttle_percent = 30
+temp_c = 75
+throttle_pct = 75
+
+[[curve]]
+temp_c = 80
+throttle_pct = 65
+
+[[curve]]
+temp_c = 85
+throttle_pct = 50
+
+[[curve]]
+temp_c = 90
+throttle_pct = 30

@@ -1,8 +1,8 @@
 [package]
 name = "ryzen-fan-curve"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Windows 11 tray app — CPU load-based power throttling for Ryzen"
+description = "Windows 11 tray app — temperature-based power throttling for Ryzen"
 authors = ["Edwin Barczyński"]
 
 [dependencies]

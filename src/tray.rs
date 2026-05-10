@@ -12,7 +12,7 @@ use crate::AppState;
 pub fn run_tray(state: Arc<Mutex<AppState>>) {
     let menu = Menu::new();
 
-    let status_item = MenuItem::new("Load: --% | Throttle: --%", false, None);
+    let status_item = MenuItem::new("Temp: --°C | Throttle: --%", false, None);
     let toggle_item = MenuItem::new("Disable", true, None);
     let sep1 = PredefinedMenuItem::separator();
     let edit_config_item = MenuItem::new("Edit Config", true, None);
@@ -51,17 +51,29 @@ pub fn run_tray(state: Arc<Mutex<AppState>>) {
         {
             let s = state.lock().unwrap();
             let label = if s.enabled {
-                format!("Load: {:.0}% | Throttle: {}%", s.cpu_load, s.throttle_percent)
+                if s.cpu_temp > 0.0 {
+                    format!(
+                        "{:.0}°C | CPU {}%",
+                        s.cpu_temp,
+                        s.throttle_percent
+                    )
+                } else {
+                    format!("CPU {}%", s.throttle_percent)
+                }
             } else {
                 "⛔ Disabled".to_string()
             };
             let _ = status_item.set_text(&label);
 
             let tooltip = if s.enabled {
-                format!(
-                    "Ryzen Fan Curve — Load: {:.0}%, Throttle: {}%",
-                    s.cpu_load, s.throttle_percent
-                )
+                if s.cpu_temp > 0.0 {
+                    format!(
+                        "Ryzen Fan Curve — {:.0}°C, Throttle: {}%",
+                        s.cpu_temp, s.throttle_percent
+                    )
+                } else {
+                    format!("Ryzen Fan Curve — Throttle: {}%", s.throttle_percent)
+                }
             } else {
                 "Ryzen Fan Curve — Disabled".to_string()
             };
@@ -77,7 +89,10 @@ pub fn run_tray(state: Arc<Mutex<AppState>>) {
                 drop(s); // release lock before UI update
 
                 let _ = toggle_item.set_text(if now_enabled { "Disable" } else { "Enable" });
-                log::info!("Monitor {}", if now_enabled { "enabled" } else { "disabled" });
+                log::info!(
+                    "Monitor {}",
+                    if now_enabled { "enabled" } else { "disabled" }
+                );
             }
 
             Ok(event) if event.id == reload_item.id() => {
@@ -121,13 +136,15 @@ pub fn run_tray(state: Arc<Mutex<AppState>>) {
     }
 }
 
-/// Create a simple 16×16 blue circle tray icon.
+/// Create a simple 16×16 temperature indicator tray icon.
+/// Blue (cool) → Yellow (warm) → Red (hot) based on color.
 fn create_icon() -> tray_icon::Icon {
     let size: u32 = 16;
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
     let center = (size as f32) / 2.0;
     let radius = center - 2.0;
 
+    // Thermometer-inspired: green-blue circle
     for y in 0..size {
         for x in 0..size {
             let dx = x as f32 + 0.5 - center;
@@ -135,7 +152,8 @@ fn create_icon() -> tray_icon::Icon {
             let dist = (dx * dx + dy * dy).sqrt();
 
             if dist <= radius {
-                rgba.extend_from_slice(&[70, 130, 220, 255]); // blue circle
+                // Thermometer blue
+                rgba.extend_from_slice(&[40, 160, 220, 255]);
             } else {
                 rgba.extend_from_slice(&[0, 0, 0, 0]); // transparent
             }

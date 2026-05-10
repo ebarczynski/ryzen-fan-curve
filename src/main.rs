@@ -7,6 +7,7 @@ mod config;
 mod cpu_load;
 mod monitor;
 mod power;
+mod temp;
 mod tray;
 
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use config::Config;
 
 pub struct AppState {
     pub enabled: bool,
-    pub cpu_load: f32,
+    pub cpu_temp: f32,
     pub throttle_percent: u8,
     pub config: Config,
     pub error_count: u32,
@@ -47,16 +48,17 @@ fn main() {
 
     log::info!("Config loaded from {}", config_path.display());
     log::info!(
-        "Curve: {} points, poll={}s, hyst={}%, ema={}",
+        "Mode: {:?}, Curve: {} points, poll={}s, hyst={}%, smoothing={}",
+        config.control_mode,
         config.curve.len(),
         config.poll_interval_secs,
         config.hysteresis_percent,
-        config.ema_alpha,
+        config.temp_smoothing,
     );
 
     let state = Arc::new(Mutex::new(AppState {
         enabled: true,
-        cpu_load: 0.0,
+        cpu_temp: 0.0,
         throttle_percent: 100,
         config,
         error_count: 0,
