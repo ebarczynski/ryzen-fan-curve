@@ -12,6 +12,27 @@ use crate::AppState;
 const MAX_CONSECUTIVE_ERRORS: u32 = 10;
 
 pub fn monitor_loop(state: Arc<Mutex<AppState>>) {
+    // Wrap everything in catch_unwind so a panic here doesn't kill the process
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        monitor_loop_inner(state)
+    }));
+
+    match result {
+        Ok(()) => log::info!("Monitor loop exited cleanly"),
+        Err(e) => {
+            let msg = if let Some(s) = e.downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = e.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            log::error!("Monitor loop panicked: {msg}");
+        }
+    }
+}
+
+fn monitor_loop_inner(state: Arc<Mutex<AppState>>) {
     // Initialize temperature reader (ADL → fallback to load proxy)
     let mut temp_reader = temp::create_reader();
 

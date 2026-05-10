@@ -223,15 +223,15 @@ mod windows_dll_handle {
 // ── Memory allocation callback ─────────────────────────────
 
 extern "system" fn adl_malloc(size: i32) -> *mut std::ffi::c_void {
-    libc_malloc(size)
+    libc_malloc(size as usize)
 }
 
 #[link(name = "msvcrt")]
 extern "C" {
-    fn malloc(size: i32) -> *mut std::ffi::c_void;
+    fn malloc(size: usize) -> *mut std::ffi::c_void;
 }
 
-fn libc_malloc(size: i32) -> *mut std::ffi::c_void {
+fn libc_malloc(size: usize) -> *mut std::ffi::c_void {
     unsafe { malloc(size) }
 }
 
@@ -324,10 +324,9 @@ impl AdlTempReader {
             return Err("No AMD adapters found".into());
         }
 
-        let mut adapters = Vec::with_capacity(num_adapters as usize);
-        unsafe {
-            adapters.set_len(num_adapters as usize);
-        }
+        let mut adapters: Vec<AdapterInfo> = (0..num_adapters as usize)
+            .map(|_| unsafe { std::mem::zeroed() })
+            .collect();
         let result = unsafe {
             (fns.adapter_info_get)(
                 adapters.as_mut_ptr(),
