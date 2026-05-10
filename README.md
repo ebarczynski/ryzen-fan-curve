@@ -1,122 +1,125 @@
-# 🌀 Ryzen Fan Curve Daemon
+# Ryzen Tray
 
-Thermal management daemon for AMD Ryzen 4700U mini PCs running under WSL2 on Windows 11.
+Windows 11 system tray app that manages Ryzen CPU TDP based on temperature.
 
-Dynamically adjusts CPU power limits (TDP) via `ryzenadj` to control fan speed — silent at idle, full power during compilation.
+Monitors CPU temperature via [RyzenAdj](https://github.com/FlyGoat/RyzenAdj) and adjusts power limits according to a configurable fan curve. Designed for the Ryzen 4700U (Lucienne) to reduce fan noise by proactively throttling TDP before temperatures spike.
+
+## Features
+
+- 🌡 **Temperature-driven TDP control** — linear interpolation between configurable curve points
+- 🔇 **Fan noise reduction** — proactively limits TDP before temps ramp up
+- 📊 **System tray status** — live temp & TDP display in tooltip and menu
+- ⏸ **Pause/Resume** — disable control without closing the app
+- 📝 **Live config reload** — edit `fan-curve.toml` and reload from the tray menu
+- 🚀 **Auto-start** — optional login auto-start via Registry Run key
+- 🪶 **Lightweight** — ~2-5 MB binary, ~5-10 MB RAM, zero CPU when idle
+
+## Tech Stack
+
+| Component | Technology |
+|-----------|-----------|
+| Language | Rust |
+| System tray | `tray-icon` crate (Win32 Shell_NotifyIconW) |
+| Temp & TDP | RyzenAdj CLI subprocess |
+| Config | TOML + serde |
+| Auto-start | Windows Registry (HKCU\...\Run) via `winreg` |
+
+## Prerequisites
+
+- **Windows 11** (64-bit)
+- **RyzenAdj v0.14+** — download from [releases](https://github.com/FlyGoat/RyzenAdj/releases)
+- **Admin privileges** — required for RyzenAdj SMU access
+
+## Build
+
+### From Windows (recommended)
+
+```powershell
+# Install Rust if needed
+# https://rustup.rs
+
+# Clone and build
+git clone <repo-url>
+cd ryzen-fan-curve
+cargo build --release
+
+# Output: target/release/ryzen-tray.exe
+```
+
+### From WSL (cross-compilation)
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+sudo apt install mingw-w64
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+## Install
+
+1. Copy `ryzen-tray.exe` to your preferred location (e.g., `C:\Tools\RyzenTray\`)
+2. Copy `ryzenadj.exe` to the same directory (or set `ryzenadj_path` in config)
+3. Copy `fan-curve.toml` to the same directory
+4. **Right-click → Run as administrator** (required for SMU access)
+5. Optionally enable auto-start from the tray menu
+
+## Configuration
+
+Edit `fan-curve.toml` (next to the exe or in `%APPDATA%\RyzenTray\`):
+
+```toml
+poll_interval_secs = 2
+hysteresis = 2.0
+
+[[curve]]
+temp = 40
+tdp = 25000  # 25W when cool
+
+[[curve]]
+temp = 60
+tdp = 15000  # 15W
+
+[[curve]]
+temp = 80
+tdp = 5000   # 5W heavy throttle
+```
+
+## Tray Menu
+
+| Item | Action |
+|------|--------|
+| Status | Shows current temp / TDP (read-only) |
+| Disable / Enable | Pause or resume fan curve control |
+| Edit Config | Opens `fan-curve.toml` in default editor |
+| Reload Config | Re-reads config without restarting |
+| Auto-start on Login | Toggle Windows auto-start |
+| Quit | Exit the app |
 
 ## Architecture
 
 ```
-WSL2 (Ubuntu)                     Windows 11
-┌───────────────────┐             ┌───────────────────────┐
-│  ryzen-fan-curve  │───HTTP────▶│  ryzenadj_bridge.ps1  │
-│  (Rust daemon)    │◀──JSON────│  (SYSTEM privileges)  │
-│                   │             │         │             │
-│  /proc/stat       │             │    ryzenadj.exe       │──▶ Ryzen 4700U
-│  /proc/*/cmdline  │             │    (v0.17.0)          │    SMU/PMU
-└───────────────────┘             └───────────────────────┘
-       port 5930                      Task Scheduler
-```
-
-**Why the bridge?** WSL2 cannot pass Windows admin privileges to child `.exe` processes. The bridge runs as a Windows Scheduled Task with SYSTEM privileges.
-
-## Quick Start
-
-### 1. Build the Rust daemon
-
-```bash
-cd ~/projects/ryzen-fan-curve
-cargo build --release
-```
-
-### 2. Install the Windows bridge
-
-Open **Command Prompt as Administrator** and run:
-
-```cmd
-\\wsl.localhost\Ubuntu\home\ed\projects\ryzen-fan-curve\bridge\install_bridge.bat
-```
-
-Or open the folder in Explorer: `\\wsl.localhost\Ubuntu\home\ed\projects\ryzen-fan-curve\bridge\` and right-click `install_bridge.bat` → **Run as Administrator**.
-
-### 3. Test
-
-```bash
-# Test simulation (no hardware needed)
-./target/release/ryzen-fan-curve --simulate
-
-# Test with real hardware
-./target/release/ryzen-fan-curve --dry-run --verbose --once
-
-# Run for real
-./target/release/ryzen-fan-curve
-```
-
-## Profiles
-
-| Profile | STAPM | Fast Boost | Slow | Target Temp | Use Case |
-|---------|-------|------------|------|-------------|----------|
-| **Silent** | 8W | 10W | 8W | 60°C | Idle, Hermes agent waiting |
-| **Balanced** | 15W | 18W | 15W | 75°C | Normal operation |
-| **Performance** | 25W | 30W | 25W | 85°C | Compilation, heavy tasks |
-
-### Auto Mode (default)
-
-- 🔥 **Compilation detected** → **immediate Performance**
-- 📈 CPU > 60% for 6s → Performance
-- 📉 CPU < 15% for 24s → Balanced → Silent
-- 🌡️ Approaching 90°C → gradual TDP reduction
-- 🚨 Critical 95°C → minimum TDP
-
-## CLI
-
-```
-ryzen-fan-curve [OPTIONS]
-
-Options:
-  -c, --config <CONFIG>        Config file [default: fan-curve.toml]
-  -p, --profile <PROFILE>      silent, balanced, performance, auto [default: auto]
-      --once                   Run once and exit
-  -v, --verbose                Verbose logging
-      --dry-run                Show actions without hardware changes
-      --simulate               Simulation mode (no hardware needed)
-```
-
-## Bridge Management
-
-```cmd
-:: Start bridge
-schtasks /run /tn "RyzenAdjBridge"
-
-:: Stop bridge
-schtasks /end /tn "RyzenAdjBridge"
-
-:: Remove bridge
-bridge\uninstall_bridge.bat
-
-:: Check bridge status
-schtasks /query /tn "RyzenAdjBridge"
-
-:: Manual test (from Admin PowerShell)
-Invoke-WebRequest http://127.0.0.1:5930/health -UseBasicParsing
-Invoke-WebRequest http://127.0.0.1:5930/info -UseBasicParsing
-```
-
-## Tuning
-
-Edit `fan-curve.toml` (generated on first run):
-
-```toml
-# Fan still noisy? Lower these:
-[profiles.silent]
-stapm_limit_mw = 6000
-
-# CPU throttling? Raise these:
-[profiles.performance]
-stapm_limit_mw = 25000
-
-[hardware]
-throttle_temp_c = 92.0
+┌─────────────────────────────────────┐
+│         Main Thread                 │
+│    ┌──────────────────────┐         │
+│    │   Tray Icon + Menu   │         │
+│    │   (tray-icon crate)  │         │
+│    └──────────┬───────────┘         │
+│               │ 100ms poll          │
+│    ┌──────────▼───────────┐         │
+│    │   Event Loop         │         │
+│    │   - Menu events      │         │
+│    │   - Tooltip updates  │         │
+│    └──────────────────────┘         │
+├─────────────────────────────────────┤
+│       Monitor Thread                │
+│    ┌──────────────────────┐         │
+│    │  Every N seconds:    │         │
+│    │  1. Read temp        │─────────┼──► ryzenadj --info
+│    │  2. Lookup curve     │         │
+│    │  3. Apply TDP        │─────────┼──► ryzenadj --stapm-limit ...
+│    │  4. Update state     │         │
+│    └──────────────────────┘         │
+│    Shared via Arc<Mutex<AppState>>  │
+└─────────────────────────────────────┘
 ```
 
 ## License

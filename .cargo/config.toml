@@ -1,0 +1,7 @@
+# Cross-compilation from WSL to Windows (GNU toolchain)
+# Requires: sudo apt install mingw-w64
+#
+# Usage: cargo build --release --target x86_64-pc-windows-gnu
+
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"

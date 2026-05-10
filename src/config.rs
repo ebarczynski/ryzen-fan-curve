@@ -1,199 +1,184 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-/// Top-level configuration
+/// Fan curve configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    pub daemon: DaemonConfig,
-    pub hardware: HardwareConfig,
-    pub profiles: ProfilesConfig,
-    pub auto: AutoConfig,
-}
+    /// Path to ryzenadj executable (default: search next to this exe, then PATH)
+    pub ryzenadj_path: Option<String>,
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DaemonConfig {
     /// Polling interval in seconds
-    #[serde(default = "default_interval")]
-    pub interval_secs: u64,
+    #[serde(default = "default_poll_interval")]
+    pub poll_interval_secs: u64,
 
-    /// Log level: trace, debug, info, warn, error
-    #[serde(default = "default_log_level")]
-    pub log_level: String,
+    /// Hysteresis: minimum temperature change (°C) before adjusting TDP.
+    /// Prevents rapid oscillation at curve boundaries.
+    #[serde(default = "default_hysteresis")]
+    pub hysteresis: f32,
 
-    /// PID file path (for daemon mode)
-    #[serde(default = "default_pid_file")]
-    pub pid_file: PathBuf,
+    /// Fan curve points sorted by temperature.
+    /// Higher temp → lower TDP (thermal throttling).
+    /// Lower temp → higher TDP (full performance when cool).
+    pub curve: Vec<CurvePoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HardwareConfig {
-    /// Path to ryzenadj.exe
-    #[serde(default = "default_ryzenadj_path")]
-    pub ryzenadj_path: PathBuf,
-
-    /// Ryzen 4700U max TDP in milliwatts (25000 = 25W)
-    #[serde(default = "default_max_tdp")]
-    pub max_tdp_mw: u64,
-
-    /// Ryzen 4700U min TDP in milliwatts (5000 = 5W)
-    #[serde(default = "default_min_tdp")]
-    pub min_tdp_mw: u64,
-
-    /// Thermal throttle temperature in °C (start backing off)
-    #[serde(default = "default_throttle_temp")]
-    pub throttle_temp_c: f64,
-
-    /// Critical temperature in °C (force minimum TDP)
-    #[serde(default = "default_critical_temp")]
-    pub critical_temp_c: f64,
+pub struct CurvePoint {
+    /// Temperature threshold in °C
+    pub temp: f32,
+    /// TDP limit in milliwatts (e.g., 25000 = 25W)
+    pub tdp: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProfilesConfig {
-    pub silent: ProfileDef,
-    pub balanced: ProfileDef,
-    pub performance: ProfileDef,
+fn default_poll_interval() -> u64 {
+    2
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProfileDef {
-    /// Stapm (long-term) TDP limit in milliwatts
-    pub stapm_limit_mw: u64,
-
-    /// Fast (short-term boost) TDP limit in milliwatts
-    pub fast_limit_mw: u64,
-
-    /// Slow (sustained) TDP limit in milliwatts
-    pub slow_limit_mw: u64,
-
-    /// Target temperature ceiling in °C
-    pub target_temp_c: f64,
+fn default_hysteresis() -> f32 {
+    2.0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AutoConfig {
-    /// CPU usage threshold (%) to consider "idle"
-    #[serde(default = "default_idle_threshold")]
-    pub idle_cpu_threshold: f64,
-
-    /// CPU usage threshold (%) to consider "heavy load" (compilation, etc.)
-    #[serde(default = "default_heavy_threshold")]
-    pub heavy_cpu_threshold: f64,
-
-    /// Number of consecutive polls at heavy load before switching to performance
-    #[serde(default = "default_ramp_up_count")]
-    pub ramp_up_polls: u32,
-
-    /// Number of consecutive polls at idle before switching to silent
-    #[serde(default = "default_ramp_down_count")]
-    pub ramp_down_polls: u32,
-
-    /// Process names that indicate compilation (trigger immediate performance mode)
-    #[serde(default = "default_compile_processes")]
-    pub compile_processes: Vec<String>,
-}
-
-// Defaults
-fn default_interval() -> u64 { 3 }
-fn default_log_level() -> String { "info".into() }
-fn default_pid_file() -> PathBuf { "/tmp/ryzen-fan-curve.pid".into() }
-fn default_ryzenadj_path() -> PathBuf {
-    PathBuf::from(r"C:\Users\barcz\AppData\Local\ryzenadj\ryzenadj.exe")
-}
-fn default_max_tdp() -> u64 { 25000 }
-fn default_min_tdp() -> u64 { 5000 }
-fn default_throttle_temp() -> f64 { 90.0 }
-fn default_critical_temp() -> f64 { 95.0 }
-fn default_idle_threshold() -> f64 { 15.0 }
-fn default_heavy_threshold() -> f64 { 60.0 }
-fn default_ramp_up_count() -> u32 { 2 }
-fn default_ramp_down_count() -> u32 { 8 }
-fn default_compile_processes() -> Vec<String> {
-    vec![
-        "rustc".into(),
-        "cargo".into(),
-        "cc".into(),
-        "c++".into(),
-        "gcc".into(),
-        "g++".into(),
-        "make".into(),
-        "cmake".into(),
-        "ninja".into(),
-        "ld".into(),
-        "linker".into(),
-        "clang".into(),
-        "node".into(),       // for JS/TS builds
-        "pip".into(),        // Python package builds
-        "setup.py".into(),
-        "buildkitd".into(),
-        "docker".into(),     // docker builds
-        "go".into(),         // Go compilation
-    ]
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            ryzenadj_path: None,
+            poll_interval_secs: 2,
+            hysteresis: 2.0,
+            curve: vec![
+                CurvePoint { temp: 40.0, tdp: 25000 },
+                CurvePoint { temp: 50.0, tdp: 20000 },
+                CurvePoint { temp: 60.0, tdp: 15000 },
+                CurvePoint { temp: 70.0, tdp: 10000 },
+                CurvePoint { temp: 80.0, tdp: 5000 },
+            ],
+        }
+    }
 }
 
 impl Config {
-    pub fn load(path: &str) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+    pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let content = fs::read_to_string(path)?;
         let config: Config = toml::from_str(&content)?;
-        config.validate()?;
         Ok(config)
     }
 
-    pub fn generate_default() -> Self {
-        Config {
-            daemon: DaemonConfig {
-                interval_secs: 3,
-                log_level: "info".into(),
-                pid_file: default_pid_file(),
-            },
-            hardware: HardwareConfig {
-                ryzenadj_path: default_ryzenadj_path(),
-                max_tdp_mw: 25000,
-                min_tdp_mw: 5000,
-                throttle_temp_c: 90.0,
-                critical_temp_c: 95.0,
-            },
-            profiles: ProfilesConfig {
-                silent: ProfileDef {
-                    stapm_limit_mw: 8000,
-                    fast_limit_mw: 10000,
-                    slow_limit_mw: 8000,
-                    target_temp_c: 60.0,
-                },
-                balanced: ProfileDef {
-                    stapm_limit_mw: 15000,
-                    fast_limit_mw: 18000,
-                    slow_limit_mw: 15000,
-                    target_temp_c: 75.0,
-                },
-                performance: ProfileDef {
-                    stapm_limit_mw: 25000,
-                    fast_limit_mw: 30000,
-                    slow_limit_mw: 25000,
-                    target_temp_c: 85.0,
-                },
-            },
-            auto: AutoConfig {
-                idle_cpu_threshold: 15.0,
-                heavy_cpu_threshold: 60.0,
-                ramp_up_polls: 2,
-                ramp_down_polls: 8,
-                compile_processes: default_compile_processes(),
-            },
+    pub fn save(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
-    }
-
-    pub fn to_toml_string(&self) -> anyhow::Result<String> {
-        Ok(toml::to_string_pretty(self)?)
-    }
-
-    fn validate(&self) -> anyhow::Result<()> {
-        if self.hardware.min_tdp_mw >= self.hardware.max_tdp_mw {
-            anyhow::bail!("min_tdp_mw must be less than max_tdp_mw");
-        }
-        if self.hardware.throttle_temp_c >= self.hardware.critical_temp_c {
-            anyhow::bail!("throttle_temp_c must be less than critical_temp_c");
-        }
+        let content = toml::to_string_pretty(self)?;
+        fs::write(path, content)?;
         Ok(())
+    }
+
+    /// Look up TDP for a given temperature by linearly interpolating the curve.
+    /// Below the lowest point → use that TDP. Above the highest → use that TDP.
+    pub fn tdp_for_temp(&self, temp: f32) -> u32 {
+        if self.curve.is_empty() {
+            return 25000;
+        }
+
+        let mut sorted = self.curve.clone();
+        sorted.sort_by(|a, b| a.temp.partial_cmp(&b.temp).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Below the lowest temperature point → highest TDP (coolest = max power)
+        if temp <= sorted[0].temp {
+            return sorted[0].tdp;
+        }
+
+        // Above the highest → lowest TDP (hottest = heavy throttle)
+        if temp >= sorted.last().unwrap().temp {
+            return sorted.last().unwrap().tdp;
+        }
+
+        // Linear interpolation between the two bracketing points
+        for i in 0..sorted.len() - 1 {
+            if temp >= sorted[i].temp && temp <= sorted[i + 1].temp {
+                let fraction =
+                    (temp - sorted[i].temp) / (sorted[i + 1].temp - sorted[i].temp);
+                let tdp_low = sorted[i].tdp as f64;
+                let tdp_high = sorted[i + 1].tdp as f64;
+                // Higher temp → lower TDP, so we interpolate inversely
+                return (tdp_low + (tdp_high - tdp_low) * fraction as f64) as u32;
+            }
+        }
+
+        sorted.last().unwrap().tdp
+    }
+}
+
+/// Find the config file path. Searches:
+/// 1. Next to the executable
+/// 2. In %APPDATA%/RyzenTray/ (Windows)
+/// 3. Falls back to exe directory
+pub fn find_config_path() -> PathBuf {
+    // Try next to executable first
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("fan-curve.toml");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+
+    // Try %APPDATA%/RyzenTray/
+    if let Some(appdata) = dirs_appdata() {
+        let dir = PathBuf::from(appdata).join("RyzenTray");
+        let candidate = dir.join("fan-curve.toml");
+        if candidate.exists() {
+            return candidate;
+        }
+        // Create and return default path
+        let _ = fs::create_dir_all(&dir);
+        return candidate;
+    }
+
+    // Fallback: next to exe
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("fan-curve.toml");
+        }
+    }
+
+    PathBuf::from("fan-curve.toml")
+}
+
+#[cfg(target_os = "windows")]
+fn dirs_appdata() -> Option<String> {
+    std::env::var("APPDATA").ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn dirs_appdata() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tdp_interpolation() {
+        let config = Config::default();
+
+        // Below range → max TDP
+        assert_eq!(config.tdp_for_temp(30.0), 25000);
+
+        // At exact points
+        assert_eq!(config.tdp_for_temp(40.0), 25000);
+        assert_eq!(config.tdp_for_temp(50.0), 20000);
+        assert_eq!(config.tdp_for_temp(80.0), 5000);
+
+        // Above range → min TDP
+        assert_eq!(config.tdp_for_temp(90.0), 5000);
+
+        // Between points (linear interpolation)
+        // At 45°C: halfway between 25000 and 20000 → 22500
+        assert_eq!(config.tdp_for_temp(45.0), 22500);
+
+        // At 65°C: halfway between 15000 and 10000 → 12500
+        assert_eq!(config.tdp_for_temp(65.0), 12500);
     }
 }

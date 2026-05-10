@@ -1,122 +1,221 @@
-mod cli;
+//! Ryzen Tray — Windows system tray TDP fan curve controller.
+//!
+//! Monitors CPU temperature via ryzenadj and adjusts TDP limits
+//! according to a configurable fan curve. Runs as a system tray app.
+
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod autostart;
 mod config;
-mod engine;
-mod hardware;
-mod simulation;
+mod monitor;
+mod ryzenadj;
+mod tray;
 
-use clap::Parser;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tray_icon::menu::MenuEvent;
+
 use config::Config;
-use engine::{FanCurveEngine, Profile};
-use std::io::Write;
-use tracing::{debug, error, info, warn};
-use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let args = cli::Args::parse();
+/// Shared application state between main thread and monitor thread.
+pub struct AppState {
+    pub config: Config,
+    pub enabled: bool,
+    pub current_temp: f32,
+    pub current_tdp: u32,
+    pub last_applied_tdp: u32,
+    pub last_change_temp: f32,
+}
 
-    // Initialize logging
-    let log_level = if args.verbose { "debug" } else { "info" };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new(log_level)),
-        )
-        .with_target(false)
-        .with_thread_ids(false)
+fn main() {
+    // Initialize logger.
+    // On Windows with windows_subsystem = "windows", stderr goes nowhere visible,
+    // but env_logger will write to the Windows debug output (via OutputDebugString)
+    // or to a file if configured.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format_timestamp_secs()
         .init();
 
-    info!("🌀 Ryzen Fan Curve Daemon v0.1.0");
-    info!("   Ryzen 4700U Mini PC Thermal Manager");
+    log::info!("=== Ryzen Tray v{} starting ===", env!("CARGO_PKG_VERSION"));
 
-    // Simulation mode: test engine logic without hardware
-    if args.simulate {
-        simulation::run_simulation();
-        return Ok(());
-    }
-
-    // Load or generate config
-    let config = if std::path::Path::new(&args.config).exists() {
-        info!("Loading config from {}", args.config);
-        Config::load(&args.config)?
-    } else {
-        info!("Generating default config at {}", args.config);
-        let config = Config::generate_default();
-        let toml_str = config.to_toml_string()?;
-        let mut file = std::fs::File::create(&args.config)?;
-        file.write_all(toml_str.as_bytes())?;
-        info!("Default config written to {}", args.config);
-        config
-    };
-
-    // Determine initial profile
-    let initial_profile = if args.profile == "auto" {
-        Profile::Balanced
-    } else {
-        Profile::from_str(&args.profile).unwrap_or_else(|| {
-            warn!("Unknown profile '{}', using Balanced", args.profile);
-            Profile::Balanced
-        })
-    };
-
-    info!("Initial profile: {} (auto={})", initial_profile, args.profile == "auto");
-    info!("Poll interval: {}s", config.daemon.interval_secs);
-
-    if args.dry_run {
-        info!("🏃 DRY RUN MODE - no hardware changes will be made");
-    }
-
-    // Check bridge connectivity
-    info!("Checking ryzenadj bridge at http://127.0.0.1:5930 ...");
-    match hardware::check_bridge_health().await {
-        Ok(true) => info!("✅ Bridge is reachable"),
-        Ok(false) | Err(_) => {
-            error!("❌ Bridge is NOT reachable at http://127.0.0.1:5930");
-            error!("   The bridge must be running on Windows with admin privileges.");
-            error!("   Install it by running bridge/install_bridge.bat as Administrator.");
-            error!("");
-            error!("   Or start manually from an Admin PowerShell:");
-            error!("   cd C:\\path\\to\\bridge && python ryzenadj_bridge.py");
-            if !args.dry_run {
-                anyhow::bail!("Bridge not available. Use --dry-run to test without hardware.");
-            }
+    // ── Load configuration ──────────────────────────────────────────
+    let config_path = config::find_config_path();
+    let config = match Config::load(&config_path) {
+        Ok(c) => {
+            log::info!("Config loaded: {}", config_path.display());
+            c
         }
+        Err(e) => {
+            log::warn!("Config load failed ({}) — using defaults", e);
+            let c = Config::default();
+            if let Err(e) = c.save(&config_path) {
+                log::warn!("Could not save default config: {}", e);
+            } else {
+                log::info!("Default config saved to: {}", config_path.display());
+            }
+            c
+        }
+    };
+
+    // ── Verify ryzenadj is available ────────────────────────────────
+    let ryzenadj = ryzenadj::find_ryzenadj(&config);
+    if ryzenadj.exists() {
+        log::info!("RyzenAdj found: {}", ryzenadj.display());
+    } else {
+        log::error!(
+            "RyzenAdj NOT found at {} — temp readings will fail. \
+             Place ryzenadj.exe next to this app or set ryzenadj_path in config.",
+            ryzenadj.display()
+        );
     }
 
-    // Create engine
-    let mut engine = FanCurveEngine::new(initial_profile);
+    // ── Shared state ────────────────────────────────────────────────
+    let state = Arc::new(Mutex::new(AppState {
+        config: config.clone(),
+        enabled: true,
+        current_temp: 0.0,
+        current_tdp: 0,
+        last_applied_tdp: 0,
+        last_change_temp: 0.0,
+    }));
+    let running = Arc::new(AtomicBool::new(true));
 
-    // Main loop
-    let interval = tokio::time::Duration::from_secs(config.daemon.interval_secs);
-    let mut tick_interval = tokio::time::interval(interval);
+    // ── Check auto-start status ─────────────────────────────────────
+    let autostart_enabled = autostart::is_enabled();
+    log::info!(
+        "Auto-start: {}",
+        if autostart_enabled { "enabled" } else { "disabled" }
+    );
 
-    // First tick immediately
-    tick_interval.tick().await;
+    // ── Create system tray ──────────────────────────────────────────
+    let tray = match tray::TrayApp::new(autostart_enabled) {
+        Ok(t) => {
+            log::info!("Tray icon created");
+            t
+        }
+        Err(e) => {
+            log::error!("Failed to create tray icon: {}", e);
+            log::error!("This application requires a graphical session (desktop).");
+            std::process::exit(1);
+        }
+    };
 
-    loop {
-        tick_interval.tick().await;
+    // ── Spawn monitor thread ────────────────────────────────────────
+    {
+        let state = Arc::clone(&state);
+        let running = Arc::clone(&running);
+        std::thread::Builder::new()
+            .name("monitor".into())
+            .spawn(move || monitor::run(&state, &running))
+            .expect("Failed to spawn monitor thread");
+    }
 
-        match hardware::read_thermal_state(&config).await {
-            Ok(state) => {
-                debug!(
-                    "Thermal state: temp={:.1}°C cpu={:.1}% compile={:?}",
-                    state.cpu_temp_c, state.cpu_usage_pct, state.compile_processes
-                );
+    log::info!("Ryzen Tray is running");
 
-                if let Err(e) = engine.tick(&state, &config, args.dry_run).await {
-                    error!("Engine tick failed: {}", e);
+    // ── Main event loop ─────────────────────────────────────────────
+    let menu_rx = MenuEvent::receiver();
+    let mut last_status_text = String::new();
+
+    while running.load(Ordering::SeqCst) {
+        // Process tray menu events
+        if let Ok(event) = menu_rx.try_recv() {
+            let id = event.id();
+
+            if tray.is_quit(&id) {
+                log::info!("Quit requested via tray menu");
+                running.store(false, Ordering::SeqCst);
+                break;
+            }
+
+            if tray.is_toggle(&id) {
+                let mut s = state.lock().unwrap();
+                s.enabled = !s.enabled;
+                let enabled = s.enabled;
+                drop(s);
+
+                tray.set_toggle_enabled(enabled);
+                log::info!("Monitor {}", if enabled { "enabled" } else { "disabled" });
+            }
+
+            if tray.is_edit_config(&id) {
+                log::info!("Opening config file: {}", config_path.display());
+                open_file_in_editor(&config_path);
+            }
+
+            if tray.is_reload_config(&id) {
+                match Config::load(&config_path) {
+                    Ok(new_config) => {
+                        let mut s = state.lock().unwrap();
+                        s.config = new_config;
+                        log::info!("Config reloaded from {}", config_path.display());
+                    }
+                    Err(e) => {
+                        log::error!("Failed to reload config: {}", e);
+                    }
                 }
             }
-            Err(e) => {
-                error!("Failed to read thermal state: {}", e);
+
+            if tray.is_autostart(&id) {
+                let new_state = !autostart::is_enabled();
+                match autostart::set_enabled(new_state) {
+                    Ok(()) => {
+                        tray.set_autostart_checked(new_state);
+                    }
+                    Err(e) => {
+                        log::error!("Failed to set auto-start: {}", e);
+                    }
+                }
             }
         }
 
-        if args.once {
-            info!("--once flag set, exiting after first tick");
-            break;
+        // Update status menu item and tooltip
+        {
+            let s = state.lock().unwrap();
+            let status = format!(
+                "{:.1}°C | {:.1}W",
+                s.current_temp,
+                s.current_tdp as f32 / 1000.0
+            );
+
+            if status != last_status_text {
+                tray.update_status(s.current_temp, s.current_tdp, s.enabled);
+
+                let tooltip = if s.current_temp > 0.0 {
+                    if s.enabled {
+                        format!("Ryzen Tray: {:.1}°C / {:.1}W", s.current_temp, s.current_tdp as f32 / 1000.0)
+                    } else {
+                        format!("Ryzen Tray: PAUSED ({:.1}°C)", s.current_temp)
+                    }
+                } else {
+                    "Ryzen Tray: Starting...".to_string()
+                };
+                tray.set_tooltip(&tooltip);
+                last_status_text = status;
+            }
         }
+
+        // Poll at 10 Hz — responsive enough for menu clicks, light on CPU
+        std::thread::sleep(Duration::from_millis(100));
     }
 
-    Ok(())
+    log::info!("=== Ryzen Tray shutting down ===");
+}
+
+/// Open a file with the system's default application (Notepad, etc.).
+#[cfg(target_os = "windows")]
+fn open_file_in_editor(path: &std::path::Path) {
+    match std::process::Command::new("cmd.exe")
+        .args(["/C", "start", "", &path.to_string_lossy()])
+        .spawn()
+    {
+        Ok(_) => log::info!("Opened config in default editor"),
+        Err(e) => log::error!("Failed to open config: {}", e),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_file_in_editor(path: &std::path::Path) {
+    log::warn!("Opening files not supported on this platform");
 }

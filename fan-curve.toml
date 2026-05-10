@@ -1,55 +1,43 @@
-[daemon]
-interval_secs = 3
-log_level = "info"
-pid_file = "/tmp/ryzen-fan-curve.pid"
+# Ryzen Tray — Fan Curve Configuration
+#
+# Temperature thresholds and TDP limits.
+# The daemon interpolates linearly between points.
+# Higher temperature → lower TDP (thermal throttling).
+#
+# TDP values are in milliwatts (e.g., 25000 = 25W)
 
-[hardware]
-ryzenadj_path = 'C:\Users\barcz\AppData\Local\ryzenadj\ryzenadj.exe'
-max_tdp_mw = 25000
-min_tdp_mw = 5000
-throttle_temp_c = 90.0
-critical_temp_c = 95.0
+# Path to ryzenadj executable.
+# If not set, searches: next to this exe → %LOCALAPPDATA%\ryzenadj → system PATH
+# ryzenadj_path = "C:\\path\\to\\ryzenadj.exe"
 
-[profiles.silent]
-stapm_limit_mw = 8000
-fast_limit_mw = 10000
-slow_limit_mw = 8000
-target_temp_c = 60.0
+# How often to poll temperature (seconds)
+poll_interval_secs = 2
 
-[profiles.balanced]
-stapm_limit_mw = 15000
-fast_limit_mw = 18000
-slow_limit_mw = 15000
-target_temp_c = 75.0
+# Hysteresis: minimum temperature change (°C) before adjusting TDP.
+# Prevents rapid oscillation at curve boundaries.
+# Example: if TDP was set at 60°C and hysteresis is 2,
+# TDP won't change again until temp reaches 58°C or 62°C.
+hysteresis = 2.0
 
-[profiles.performance]
-stapm_limit_mw = 25000
-fast_limit_mw = 30000
-slow_limit_mw = 25000
-target_temp_c = 85.0
+# Fan curve points: [[temp °C, TDP mW], ...]
+# Sorted by temperature. The daemon interpolates between adjacent points.
 
-[auto]
-idle_cpu_threshold = 15.0
-heavy_cpu_threshold = 60.0
-ramp_up_polls = 2
-ramp_down_polls = 8
-compile_processes = [
-    "rustc",
-    "cargo",
-    "cc",
-    "c++",
-    "gcc",
-    "g++",
-    "make",
-    "cmake",
-    "ninja",
-    "ld",
-    "linker",
-    "clang",
-    "node",
-    "pip",
-    "setup.py",
-    "buildkitd",
-    "docker",
-    "go",
-]
+[[curve]]
+temp = 40
+tdp = 25000  # 25W — full power when cool
+
+[[curve]]
+temp = 50
+tdp = 20000  # 20W
+
+[[curve]]
+temp = 60
+tdp = 15000  # 15W
+
+[[curve]]
+temp = 70
+tdp = 10000  # 10W — getting warm
+
+[[curve]]
+temp = 80
+tdp = 5000   #  5W — heavy thermal throttle

@@ -1,1 +1,6 @@
 /target
+*.exe
+*.pdb
+*.dll
+.env
+*.log
