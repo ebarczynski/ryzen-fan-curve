@@ -54,20 +54,45 @@ pub fn open_settings(state: Arc<Mutex<AppState>>) {
         .settings_open
         .store(true, Ordering::Relaxed);
 
+    let state_ptr = state.clone();
     std::thread::spawn(move || {
-        let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([720.0, 620.0])
-                .with_min_inner_size([500.0, 400.0])
-                .with_title("Ryzen Fan Curve Settings"),
-            ..Default::default()
-        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let options = eframe::NativeOptions {
+                viewport: egui::ViewportBuilder::default()
+                    .with_inner_size([720.0, 620.0])
+                    .with_min_inner_size([500.0, 400.0])
+                    .with_title("Ryzen Fan Curve Settings"),
+                ..Default::default()
+            };
 
-        let _ = eframe::run_native(
-            "Ryzen Fan Curve Settings",
-            options,
-            Box::new(|_cc| Ok(Box::new(SettingsWindow::new(state)))),
-        );
+            eframe::run_native(
+                "Ryzen Fan Curve Settings",
+                options,
+                Box::new(|_cc| Ok(Box::new(SettingsWindow::new(state)))),
+            )
+        }));
+
+        match result {
+            Ok(Ok(_)) => log::info!("Settings window closed normally"),
+            Ok(Err(e)) => log::error!("Settings window error: {e}"),
+            Err(panic_val) => {
+                let msg = if let Some(s) = panic_val.downcast_ref::<&str>() {
+                    s.to_string()
+                } else if let Some(s) = panic_val.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                log::error!("Settings window panicked: {msg}");
+            }
+        }
+
+        // Always clear the flag so Settings can be reopened
+        state_ptr
+            .lock()
+            .unwrap()
+            .settings_open
+            .store(false, Ordering::Relaxed);
     });
 }
 

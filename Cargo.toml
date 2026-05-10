@@ -24,7 +24,10 @@ windows-sys = { version = "0.59", features = [
 opt-level = "s"
 lto = true
 strip = true
-panic = "abort"
+# panic = "unwind" is REQUIRED — eframe::run_native runs on a spawned thread
+# and may panic if graphics init fails. With "abort", any thread panic kills
+# the entire tray app. "unwind" lets us catch the panic and keep running.
+panic = "unwind"
 
 [lints.rust]
 non_snake_case = "allow"
