@@ -15,6 +15,11 @@ winreg = "0.52"
 eframe = "0.31"
 egui = "0.31"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [profile.release]
 opt-level = "s"
 lto = true

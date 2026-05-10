@@ -1,4 +1,7 @@
 //! System tray UI with context menu.
+//!
+//! Uses a manual Windows message pump (PeekMessageW/DispatchMessageW)
+//! to dispatch Shell_NotifyIconW callbacks to tray-icon's hidden window.
 
 use std::sync::{Arc, Mutex};
 
@@ -8,6 +11,29 @@ use tray_icon::{
 };
 
 use crate::AppState;
+
+/// Pump all pending Windows messages for this thread.
+///
+/// tray-icon creates a hidden HWND_MESSAGE window internally for
+/// Shell_NotifyIconW callbacks. Without pumping, the WNDPROC never
+/// fires and right-click / context menu stops working entirely.
+#[cfg(target_os = "windows")]
+fn pump_messages() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pump_messages() {}
 
 pub fn run_tray(state: Arc<Mutex<AppState>>) {
     let menu = Menu::new();
@@ -39,7 +65,10 @@ pub fn run_tray(state: Arc<Mutex<AppState>>) {
         &quit_item,
     ]);
 
-    let tray = TrayIconBuilder::new()
+    // .with_menu() makes tray-icon auto-show the context menu on right-click.
+    // No need for on_tray_icon_event — the emit() function inside tray-icon
+    // calls show_context_menu() automatically when .menu() is set.
+    let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu) as Box<dyn ContextMenu>)
         .with_tooltip("Ryzen Fan Curve")
         .with_icon(create_icon())
@@ -49,6 +78,9 @@ pub fn run_tray(state: Arc<Mutex<AppState>>) {
     let menu_channel = MenuEvent::receiver();
 
     loop {
+        // ── CRITICAL: pump Windows messages so tray-icon's WNDPROC fires ──
+        pump_messages();
+
         // ── Update status display ──
         {
             let s = state.lock().unwrap();
@@ -79,11 +111,11 @@ pub fn run_tray(state: Arc<Mutex<AppState>>) {
             } else {
                 "Ryzen Fan Curve — Disabled".to_string()
             };
-            let _ = tray.set_tooltip(Some(&tooltip));
+            let _ = _tray.set_tooltip(Some(&tooltip));
         }
 
-        // ── Process menu events (1s timeout for status refresh) ──
-        match menu_channel.recv_timeout(std::time::Duration::from_secs(1)) {
+        // ── Process menu events (100ms timeout for responsive pumping) ──
+        match menu_channel.recv_timeout(std::time::Duration::from_millis(100)) {
             Ok(event) if event.id == toggle_item.id() => {
                 let mut s = state.lock().unwrap();
                 s.enabled = !s.enabled;
@@ -143,7 +175,6 @@ pub fn run_tray(state: Arc<Mutex<AppState>>) {
 }
 
 /// Create a simple 16×16 temperature indicator tray icon.
-/// Blue (cool) → Yellow (warm) → Red (hot) based on color.
 fn create_icon() -> tray_icon::Icon {
     let size: u32 = 16;
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
