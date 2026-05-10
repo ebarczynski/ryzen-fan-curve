@@ -2,8 +2,15 @@
 //!
 //! No kernel drivers. Uses PROCTHROTTLEMAX to cap max processor frequency.
 //! powercfg.exe lives in %SystemRoot%\System32 — always present on Windows.
+//!
+//! All subprocess calls use CREATE_NO_WINDOW (0x08000000) to prevent
+//! console windows from flashing and stealing focus.
 
+use std::os::windows::process::CommandExt;
 use std::process::Command;
+
+// CREATE_NO_WINDOW — prevents console window from appearing
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // powercfg GUID aliases (Windows built-in, locale-independent)
 const SUB_PROCESSOR: &str = "SUB_PROCESSOR";
@@ -32,6 +39,7 @@ impl PowerManager {
     /// Parse powercfg /query output for current AC/DC throttle values.
     fn read_current_max() -> Result<(u32, u32), String> {
         let output = Command::new("powercfg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["/query", "SCHEME_CURRENT", SUB_PROCESSOR, PROCTHROTTLEMAX])
             .output()
             .map_err(|e| format!("Failed to run powercfg: {e}"))?;
@@ -78,6 +86,7 @@ impl PowerManager {
 
         // Set AC value
         let ac_out = Command::new("powercfg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "/setacvalueindex",
                 "SCHEME_CURRENT",
@@ -97,6 +106,7 @@ impl PowerManager {
 
         // Set DC value
         let dc_out = Command::new("powercfg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "/setdcvalueindex",
                 "SCHEME_CURRENT",
@@ -116,6 +126,7 @@ impl PowerManager {
 
         // Apply changes
         let apply_out = Command::new("powercfg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["/setactive", "SCHEME_CURRENT"])
             .output()
             .map_err(|e| format!("powercfg setactive failed: {e}"))?;
@@ -144,6 +155,7 @@ impl PowerManager {
         self.restored = true;
 
         let _ = Command::new("powercfg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "/setacvalueindex",
                 "SCHEME_CURRENT",
@@ -154,6 +166,7 @@ impl PowerManager {
             .output();
 
         let _ = Command::new("powercfg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "/setdcvalueindex",
                 "SCHEME_CURRENT",
@@ -164,6 +177,7 @@ impl PowerManager {
             .output();
 
         let _ = Command::new("powercfg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["/setactive", "SCHEME_CURRENT"])
             .output();
 
