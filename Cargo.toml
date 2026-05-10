@@ -1,8 +1,8 @@
 [package]
-name = "ryzen-tray"
-version = "0.1.0"
+name = "ryzen-fan-curve"
+version = "0.2.0"
 edition = "2021"
-description = "RyZen TDP fan curve controller for Windows system tray"
+description = "Windows 11 tray app — CPU load-based power throttling for Ryzen"
 authors = ["Edwin Barczyński"]
 
 [dependencies]
@@ -14,7 +14,8 @@ env_logger = "0.11"
 winreg = "0.52"
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 strip = true
 codegen-units = 1
+panic = "abort"

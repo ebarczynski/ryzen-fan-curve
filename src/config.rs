@@ -1,158 +1,113 @@
-use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::{Path, PathBuf};
+//! Fan curve configuration — CPU load → throttle mapping.
 
-/// Fan curve configuration
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurvePoint {
+    /// CPU utilization percentage (0–100) — input
+    pub load_percent: u8,
+    /// Maximum processor state percentage (5–100) — output
+    pub throttle_percent: u8,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
-    /// Path to ryzenadj executable (default: search next to this exe, then PATH)
-    pub ryzenadj_path: Option<String>,
+    /// Path to this config file (not serialized)
+    #[serde(skip)]
+    pub config_path: String,
 
     /// Polling interval in seconds
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u64,
 
-    /// Hysteresis: minimum temperature change (°C) before adjusting TDP.
-    /// Prevents rapid oscillation at curve boundaries.
+    /// Minimum throttle % change before applying (prevents oscillation)
     #[serde(default = "default_hysteresis")]
-    pub hysteresis: f32,
+    pub hysteresis_percent: u8,
 
-    /// Fan curve points sorted by temperature.
-    /// Higher temp → lower TDP (thermal throttling).
-    /// Lower temp → higher TDP (full performance when cool).
+    /// EMA alpha (0.0–1.0) for CPU load smoothing
+    #[serde(default = "default_ema_alpha")]
+    pub ema_alpha: f32,
+
+    /// Fan curve points sorted by load_percent ascending
     pub curve: Vec<CurvePoint>,
-}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CurvePoint {
-    /// Temperature threshold in °C
-    pub temp: f32,
-    /// TDP limit in milliwatts (e.g., 25000 = 25W)
-    pub tdp: u32,
+    /// Enable file logging
+    #[serde(default)]
+    pub log_enabled: bool,
 }
 
 fn default_poll_interval() -> u64 {
-    2
+    3
 }
-
-fn default_hysteresis() -> f32 {
-    2.0
+fn default_hysteresis() -> u8 {
+    5
+}
+fn default_ema_alpha() -> f32 {
+    0.3
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            ryzenadj_path: None,
-            poll_interval_secs: 2,
-            hysteresis: 2.0,
+            config_path: String::new(),
+            poll_interval_secs: default_poll_interval(),
+            hysteresis_percent: default_hysteresis(),
+            ema_alpha: default_ema_alpha(),
             curve: vec![
-                CurvePoint { temp: 40.0, tdp: 25000 },
-                CurvePoint { temp: 50.0, tdp: 20000 },
-                CurvePoint { temp: 60.0, tdp: 15000 },
-                CurvePoint { temp: 70.0, tdp: 10000 },
-                CurvePoint { temp: 80.0, tdp: 5000 },
+                CurvePoint { load_percent: 0, throttle_percent: 100 },
+                CurvePoint { load_percent: 20, throttle_percent: 100 },
+                CurvePoint { load_percent: 40, throttle_percent: 85 },
+                CurvePoint { load_percent: 60, throttle_percent: 70 },
+                CurvePoint { load_percent: 80, throttle_percent: 50 },
+                CurvePoint { load_percent: 95, throttle_percent: 30 },
             ],
+            log_enabled: false,
         }
     }
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let content = fs::read_to_string(path)?;
-        let config: Config = toml::from_str(&content)?;
+        let content = std::fs::read_to_string(path)?;
+        let mut config: Config = toml::from_str(&content)?;
+        config.config_path = path.to_string_lossy().to_string();
+        config.curve.sort_by_key(|p| p.load_percent);
         Ok(config)
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let content = toml::to_string_pretty(self)?;
-        fs::write(path, content)?;
-        Ok(())
+    pub fn save_default(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let config = Config::default();
+        let content = toml::to_string_pretty(&config)?;
+        std::fs::write(path, &content)?;
+        Ok(config)
     }
 
-    /// Look up TDP for a given temperature by linearly interpolating the curve.
-    /// Below the lowest point → use that TDP. Above the highest → use that TDP.
-    pub fn tdp_for_temp(&self, temp: f32) -> u32 {
+    /// Linearly interpolate the curve to find throttle % for a given CPU load.
+    pub fn get_throttle_for_load(&self, load_percent: f32) -> u8 {
         if self.curve.is_empty() {
-            return 25000;
+            return 100;
+        }
+        if load_percent <= self.curve[0].load_percent as f32 {
+            return self.curve[0].throttle_percent;
+        }
+        if load_percent >= self.curve.last().unwrap().load_percent as f32 {
+            return self.curve.last().unwrap().throttle_percent;
         }
 
-        let mut sorted = self.curve.clone();
-        sorted.sort_by(|a, b| a.temp.partial_cmp(&b.temp).unwrap_or(std::cmp::Ordering::Equal));
-
-        // Below the lowest temperature point → highest TDP (coolest = max power)
-        if temp <= sorted[0].temp {
-            return sorted[0].tdp;
-        }
-
-        // Above the highest → lowest TDP (hottest = heavy throttle)
-        if temp >= sorted.last().unwrap().temp {
-            return sorted.last().unwrap().tdp;
-        }
-
-        // Linear interpolation between the two bracketing points
-        for i in 0..sorted.len() - 1 {
-            if temp >= sorted[i].temp && temp <= sorted[i + 1].temp {
-                let fraction =
-                    (temp - sorted[i].temp) / (sorted[i + 1].temp - sorted[i].temp);
-                let tdp_low = sorted[i].tdp as f64;
-                let tdp_high = sorted[i + 1].tdp as f64;
-                // Higher temp → lower TDP, so we interpolate inversely
-                return (tdp_low + (tdp_high - tdp_low) * fraction as f64) as u32;
+        for i in 1..self.curve.len() {
+            let prev = &self.curve[i - 1];
+            let curr = &self.curve[i];
+            if load_percent <= curr.load_percent as f32 {
+                let t = (load_percent - prev.load_percent as f32)
+                    / (curr.load_percent as f32 - prev.load_percent as f32);
+                let result = prev.throttle_percent as f32
+                    + t * (curr.throttle_percent as f32 - prev.throttle_percent as f32);
+                return result.round() as u8;
             }
         }
-
-        sorted.last().unwrap().tdp
+        100
     }
-}
-
-/// Find the config file path. Searches:
-/// 1. Next to the executable
-/// 2. In %APPDATA%/RyzenTray/ (Windows)
-/// 3. Falls back to exe directory
-pub fn find_config_path() -> PathBuf {
-    // Try next to executable first
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("fan-curve.toml");
-            if candidate.exists() {
-                return candidate;
-            }
-        }
-    }
-
-    // Try %APPDATA%/RyzenTray/
-    if let Some(appdata) = dirs_appdata() {
-        let dir = PathBuf::from(appdata).join("RyzenTray");
-        let candidate = dir.join("fan-curve.toml");
-        if candidate.exists() {
-            return candidate;
-        }
-        // Create and return default path
-        let _ = fs::create_dir_all(&dir);
-        return candidate;
-    }
-
-    // Fallback: next to exe
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("fan-curve.toml");
-        }
-    }
-
-    PathBuf::from("fan-curve.toml")
-}
-
-#[cfg(target_os = "windows")]
-fn dirs_appdata() -> Option<String> {
-    std::env::var("APPDATA").ok()
-}
-
-#[cfg(not(target_os = "windows"))]
-fn dirs_appdata() -> Option<String> {
-    None
 }
 
 #[cfg(test)]
@@ -160,25 +115,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tdp_interpolation() {
+    fn test_interpolation() {
         let config = Config::default();
-
-        // Below range → max TDP
-        assert_eq!(config.tdp_for_temp(30.0), 25000);
-
-        // At exact points
-        assert_eq!(config.tdp_for_temp(40.0), 25000);
-        assert_eq!(config.tdp_for_temp(50.0), 20000);
-        assert_eq!(config.tdp_for_temp(80.0), 5000);
-
-        // Above range → min TDP
-        assert_eq!(config.tdp_for_temp(90.0), 5000);
-
-        // Between points (linear interpolation)
-        // At 45°C: halfway between 25000 and 20000 → 22500
-        assert_eq!(config.tdp_for_temp(45.0), 22500);
-
-        // At 65°C: halfway between 15000 and 10000 → 12500
-        assert_eq!(config.tdp_for_temp(65.0), 12500);
+        // Below first point
+        assert_eq!(config.get_throttle_for_load(-10.0), 100);
+        // At a point
+        assert_eq!(config.get_throttle_for_load(40.0), 85);
+        // Between points (40→85, 60→70): at 50% load → 77.5% throttle
+        assert_eq!(config.get_throttle_for_load(50.0), 78);
+        // Above last point
+        assert_eq!(config.get_throttle_for_load(99.0), 30);
     }
 }

@@ -1104,8 +1104,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "ryzen-tray"
-version = "0.1.0"
+name = "ryzen-fan-curve"
+version = "0.2.0"
 dependencies = [
  "env_logger",
  "log",

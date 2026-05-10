@@ -1,115 +1,98 @@
-//! Background temperature monitoring and fan curve control.
-//!
-//! Runs in a dedicated thread, polling CPU temperature and applying
-//! TDP limits based on the configured fan curve with hysteresis.
+//! Background monitor thread — polls CPU load, applies fan curve.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
+use crate::cpu_load::CpuLoadMonitor;
+use crate::power::PowerManager;
 use crate::AppState;
 
-/// Maximum consecutive read errors before auto-disabling the monitor.
+/// Too many consecutive errors → auto-disable to prevent runaway powercfg spawns.
 const MAX_CONSECUTIVE_ERRORS: u32 = 10;
 
-/// Run the monitoring loop. Blocks until `running` is set to false.
-pub fn run(state: &Mutex<AppState>, running: &AtomicBool) {
-    let mut consecutive_errors = 0u32;
+pub fn monitor_loop(state: Arc<Mutex<AppState>>) {
+    let ema_alpha = state.lock().unwrap().config.ema_alpha;
 
-    log::info!("Monitor thread started");
+    let mut cpu_monitor = match CpuLoadMonitor::new(ema_alpha) {
+        Ok(m) => m,
+        Err(e) => {
+            log::error!("Failed to init CPU load monitor: {e}");
+            return;
+        }
+    };
 
-    while running.load(Ordering::SeqCst) {
-        // Snapshot config and enabled state under a brief lock
-        let (enabled, config, last_applied, last_change_temp) = {
-            let s = state.lock().unwrap();
-            (
-                s.enabled,
-                s.config.clone(),
-                s.last_applied_tdp,
-                s.last_change_temp,
-            )
-        };
+    let mut power = match PowerManager::new() {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("Failed to init power manager: {e}");
+            return;
+        }
+    };
 
-        let ryzenadj = crate::ryzenadj::find_ryzenadj(&config);
+    log::info!("Monitor loop started");
 
-        // Read temperature (always, even when disabled, for display)
-        match crate::ryzenadj::get_temperature(&ryzenadj) {
-            Ok(temp) => {
-                consecutive_errors = 0;
+    loop {
+        let poll_secs = state.lock().unwrap().config.poll_interval_secs;
+        std::thread::sleep(std::time::Duration::from_secs(poll_secs));
 
-                if enabled {
-                    let target_tdp = config.tdp_for_temp(temp);
+        let enabled = state.lock().unwrap().enabled;
 
-                    // Hysteresis: only change TDP if:
-                    // - We haven't applied yet (first run), OR
-                    // - Target TDP differs from last applied AND
-                    //   temperature has moved >= hysteresis degrees since last change
-                    let should_apply = if last_applied == 0 {
-                        true // First run
-                    } else if target_tdp != last_applied {
-                        (temp - last_change_temp).abs() >= config.hysteresis
-                    } else {
-                        false
-                    };
-
-                    if should_apply {
-                        match crate::ryzenadj::set_tdp(&ryzenadj, target_tdp) {
-                            Ok(()) => {
-                                log::info!(
-                                    "TDP → {}mW at {:.1}°C (was {}mW)",
-                                    target_tdp,
-                                    temp,
-                                    last_applied
-                                );
-                                let mut s = state.lock().unwrap();
-                                s.current_temp = temp;
-                                s.current_tdp = target_tdp;
-                                s.last_applied_tdp = target_tdp;
-                                s.last_change_temp = temp;
-                            }
-                            Err(e) => {
-                                log::error!("Failed to set TDP: {}", e);
-                                // Still update temperature for display
-                                let mut s = state.lock().unwrap();
-                                s.current_temp = temp;
-                            }
-                        }
-                    } else {
-                        // TDP unchanged, just update temp display
-                        let mut s = state.lock().unwrap();
-                        s.current_temp = temp;
-                    }
-                } else {
-                    // Disabled: just update temp for display
-                    let mut s = state.lock().unwrap();
-                    s.current_temp = temp;
+        if !enabled {
+            // When disabled, restore full speed
+            if power.current_throttle() != 100 {
+                if let Err(e) = power.set_max_processor_percent(100) {
+                    log::error!("Failed to restore 100%: {e}");
                 }
             }
-            Err(e) => {
-                consecutive_errors += 1;
-                log::warn!(
-                    "Temperature read failed ({}/{}): {}",
-                    consecutive_errors,
-                    MAX_CONSECUTIVE_ERRORS,
-                    e
-                );
-
-                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                    log::error!("Too many consecutive errors — auto-disabling monitor");
-                    let mut s = state.lock().unwrap();
-                    s.enabled = false;
-                    consecutive_errors = 0;
-                }
-            }
+            let mut s = state.lock().unwrap();
+            s.cpu_load = 0.0;
+            s.throttle_percent = 100;
+            s.error_count = 0;
+            continue;
         }
 
-        // Sleep for the configured polling interval
-        let interval = {
-            let s = state.lock().unwrap();
-            s.config.poll_interval_secs
-        };
-        std::thread::sleep(Duration::from_secs(interval));
-    }
+        // 1. Read CPU load (smoothed with EMA)
+        let load = cpu_monitor.read_load();
 
-    log::info!("Monitor thread stopped");
+        // 2. Look up target throttle from curve
+        let (target_throttle, hysteresis) = {
+            let s = state.lock().unwrap();
+            let target = s.config.get_throttle_for_load(load);
+            (target, s.config.hysteresis_percent)
+        };
+
+        // 3. Apply hysteresis — skip if change is too small
+        let current = power.current_throttle();
+        let diff = (target_throttle as i16 - current as i16).unsigned_abs() as u8;
+
+        if diff >= hysteresis {
+            match power.set_max_processor_percent(target_throttle) {
+                Ok(()) => {
+                    let mut s = state.lock().unwrap();
+                    s.cpu_load = load;
+                    s.throttle_percent = target_throttle;
+                    s.error_count = 0;
+                }
+                Err(e) => {
+                    log::error!("Throttle failed: {e}");
+                    let mut s = state.lock().unwrap();
+                    s.cpu_load = load;
+                    s.error_count += 1;
+                    if s.error_count >= MAX_CONSECUTIVE_ERRORS {
+                        s.enabled = false;
+                        log::error!("{} consecutive errors — auto-disabled", MAX_CONSECUTIVE_ERRORS);
+                    }
+                }
+            }
+        } else {
+            // No throttle change, just update load reading
+            let mut s = state.lock().unwrap();
+            s.cpu_load = load;
+            s.error_count = 0;
+        }
+
+        log::debug!(
+            "Load: {:.1}% | Throttle: {}% → {}% (diff={}, hyst={})",
+            load, current, target_throttle, diff, hysteresis,
+        );
+    }
 }

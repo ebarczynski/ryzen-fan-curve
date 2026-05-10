@@ -1,126 +1,96 @@
-# Ryzen Tray
+# Ryzen Fan Curve — Windows 11 Tray App
 
-Windows 11 system tray app that manages Ryzen CPU TDP based on temperature.
+Lightweight system tray application for **AMD Ryzen** CPU thermal management on Windows 11.
 
-Monitors CPU temperature via [RyzenAdj](https://github.com/FlyGoat/RyzenAdj) and adjusts power limits according to a configurable fan curve. Designed for the Ryzen 4700U (Lucienne) to reduce fan noise by proactively throttling TDP before temperatures spike.
+**Zero kernel drivers. Zero security compromises.** Uses only built-in Windows APIs.
 
-## Features
+## How It Works
 
-- 🌡 **Temperature-driven TDP control** — linear interpolation between configurable curve points
-- 🔇 **Fan noise reduction** — proactively limits TDP before temps ramp up
-- 📊 **System tray status** — live temp & TDP display in tooltip and menu
-- ⏸ **Pause/Resume** — disable control without closing the app
-- 📝 **Live config reload** — edit `fan-curve.toml` and reload from the tray menu
-- 🚀 **Auto-start** — optional login auto-start via Registry Run key
-- 🪶 **Lightweight** — ~2-5 MB binary, ~5-10 MB RAM, zero CPU when idle
-
-## Tech Stack
-
-| Component | Technology |
-|-----------|-----------|
-| Language | Rust |
-| System tray | `tray-icon` crate (Win32 Shell_NotifyIconW) |
-| Temp & TDP | RyzenAdj CLI subprocess |
-| Config | TOML + serde |
-| Auto-start | Windows Registry (HKCU\...\Run) via `winreg` |
-
-## Prerequisites
-
-- **Windows 11** (64-bit)
-- **RyzenAdj v0.14+** — download from [releases](https://github.com/FlyGoat/RyzenAdj/releases)
-- **Admin privileges** — required for RyzenAdj SMU access
-
-## Build
-
-### From Windows (recommended)
-
-```powershell
-# Install Rust if needed
-# https://rustup.rs
-
-# Clone and build
-git clone <repo-url>
-cd ryzen-fan-curve
-cargo build --release
-
-# Output: target/release/ryzen-tray.exe
+```
+CPU Load → EMA smoothing → Fan curve lookup → powercfg PROCTHROTTLEMAX → Lower frequency → Less heat → Quieter fan
 ```
 
-### From WSL (cross-compilation)
+1. **Reads CPU load** via `GetSystemTimes()` (kernel32 — no driver needed)
+2. **Smooths** with exponential moving average (configurable alpha)
+3. **Looks up** the fan curve: CPU load % → max processor %
+4. **Throttles** via `powercfg /setacvalueindex PROCTHROTTLEMAX` (built-in Windows tool)
+5. Lower max CPU frequency → significantly less heat → fan stays quiet
 
-```bash
-rustup target add x86_64-pc-windows-gnu
-sudo apt install mingw-w64
-cargo build --release --target x86_64-pc-windows-gnu
-```
+### Why This Works Without Drivers
 
-## Install
-
-1. Copy `ryzen-tray.exe` to your preferred location (e.g., `C:\Tools\RyzenTray\`)
-2. Copy `ryzenadj.exe` to the same directory (or set `ryzenadj_path` in config)
-3. Copy `fan-curve.toml` to the same directory
-4. **Right-click → Run as administrator** (required for SMU access)
-5. Optionally enable auto-start from the tray menu
-
-## Configuration
-
-Edit `fan-curve.toml` (next to the exe or in `%APPDATA%\RyzenTray\`):
-
-```toml
-poll_interval_secs = 2
-hysteresis = 2.0
-
-[[curve]]
-temp = 40
-tdp = 25000  # 25W when cool
-
-[[curve]]
-temp = 60
-tdp = 15000  # 15W
-
-[[curve]]
-temp = 80
-tdp = 5000   # 5W heavy throttle
-```
-
-## Tray Menu
-
-| Item | Action |
-|------|--------|
-| Status | Shows current temp / TDP (read-only) |
-| Disable / Enable | Pause or resume fan curve control |
-| Edit Config | Opens `fan-curve.toml` in default editor |
-| Reload Config | Re-reads config without restarting |
-| Auto-start on Login | Toggle Windows auto-start |
-| Quit | Exit the app |
+- **`GetSystemTimes()`** is a standard kernel32 API available since Windows 2000
+- **`powercfg`** is a built-in Windows utility that controls processor P-states
+- On Ryzen, `PROCTHROTTLEMAX` directly limits the max P-state, reducing both frequency and voltage (DVFS)
+- Power ∝ Frequency × Voltage², so even modest throttling dramatically reduces heat output
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────┐
-│         Main Thread                 │
-│    ┌──────────────────────┐         │
-│    │   Tray Icon + Menu   │         │
-│    │   (tray-icon crate)  │         │
-│    └──────────┬───────────┘         │
-│               │ 100ms poll          │
-│    ┌──────────▼───────────┐         │
-│    │   Event Loop         │         │
-│    │   - Menu events      │         │
-│    │   - Tooltip updates  │         │
-│    └──────────────────────┘         │
-├─────────────────────────────────────┤
-│       Monitor Thread                │
-│    ┌──────────────────────┐         │
-│    │  Every N seconds:    │         │
-│    │  1. Read temp        │─────────┼──► ryzenadj --info
-│    │  2. Lookup curve     │         │
-│    │  3. Apply TDP        │─────────┼──► ryzenadj --stapm-limit ...
-│    │  4. Update state     │         │
-│    └──────────────────────┘         │
-│    Shared via Arc<Mutex<AppState>>  │
-└─────────────────────────────────────┘
+┌─────────────────────────────────────────────┐
+│  ryzen-fan-curve.exe (tray app, ~2MB)       │
+│                                             │
+│  main.rs ──► tray.rs      (UI + menu)       │
+│          ──► monitor.rs   (background loop)  │
+│               ├── cpu_load.rs (GetSystemTimes)
+│               ├── power.rs    (powercfg)     │
+│               └── config.rs   (TOML curve)   │
+│          ──► autostart.rs (Registry Run key) │
+│                                             │
+│  fan-curve.toml  (user-configurable curve)  │
+└─────────────────────────────────────────────┘
 ```
+
+## Default Fan Curve
+
+| CPU Load | Max Processor |
+|----------|--------------|
+| 0–20%    | 100%         |
+| 40%      | 85%          |
+| 60%      | 70%          |
+| 80%      | 50%          |
+| 95%      | 30%          |
+
+Edit `fan-curve.toml` to customize — changes take effect via "Reload Config" in the tray menu.
+
+## Build (cross-compile from WSL)
+
+```bash
+sudo apt install mingw-w64
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+## Build (native Windows)
+
+```powershell
+cargo build --release
+```
+
+## Deploy
+
+Place these files together in one directory:
+```
+ryzen-fan-curve.exe
+fan-curve.toml
+```
+
+Run the exe (no admin rights needed for power throttling).
+
+## System Requirements
+
+- Windows 11 (10.0.22621+)
+- AMD Ryzen processor
+- No special drivers, no Memory Integrity changes, no admin elevation
+
+## Compared to RyzenAdj
+
+| Aspect | RyzenAdj | This App |
+|--------|----------|----------|
+| Driver needed | Yes (unsigned kernel driver) | **No** |
+| Disable Memory Integrity | **Required** | Not needed |
+| Security impact | Reduces system security | **None** |
+| Temp reading | Direct SMU access | N/A (load-based) |
+| Throttle method | SMU TDP limits | Windows PROCTHROTTLEMAX |
+| Binary size | ~2MB + driver | ~2MB standalone |
 
 ## License
 

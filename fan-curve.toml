@@ -1,43 +1,55 @@
-# Ryzen Tray — Fan Curve Configuration
+# Ryzen Fan Curve Configuration
+# CPU load → max processor state (power throttling)
 #
-# Temperature thresholds and TDP limits.
-# The daemon interpolates linearly between points.
-# Higher temperature → lower TDP (thermal throttling).
+# How it works:
+#   1. Reads CPU utilization via GetSystemTimes (no driver needed)
+#   2. Applies exponential moving average to smooth spikes
+#   3. Looks up the curve below to find target max CPU %
+#   4. Sets PROCTHROTTLEMAX via powercfg (Windows built-in)
+#   5. Lower max CPU % = lower clock = less heat = quieter fan
 #
-# TDP values are in milliwatts (e.g., 25000 = 25W)
+# No kernel drivers. No security compromises. Pure Windows API.
 
-# Path to ryzenadj executable.
-# If not set, searches: next to this exe → %LOCALAPPDATA%\ryzenadj → system PATH
-# ryzenadj_path = "C:\\path\\to\\ryzenadj.exe"
+# How often to sample CPU load (seconds)
+poll_interval_secs = 3
 
-# How often to poll temperature (seconds)
-poll_interval_secs = 2
+# Minimum throttle change before applying (prevents jitter)
+hysteresis_percent = 5
 
-# Hysteresis: minimum temperature change (°C) before adjusting TDP.
-# Prevents rapid oscillation at curve boundaries.
-# Example: if TDP was set at 60°C and hysteresis is 2,
-# TDP won't change again until temp reaches 58°C or 62°C.
-hysteresis = 2.0
+# EMA smoothing factor (0.0–1.0)
+# 0.3 ≈ 8-second time constant at 3s poll interval
+# Higher = snappier response, Lower = smoother transitions
+ema_alpha = 0.3
 
-# Fan curve points: [[temp °C, TDP mW], ...]
-# Sorted by temperature. The daemon interpolates between adjacent points.
+# File logging (also check Windows Event Log)
+log_enabled = false
 
-[[curve]]
-temp = 40
-tdp = 25000  # 25W — full power when cool
-
-[[curve]]
-temp = 50
-tdp = 20000  # 20W
+# ── Fan Curve ──────────────────────────────────────────────
+# load_percent:   CPU utilization (0–100%)
+# throttle_percent: maximum processor state (5–100%)
+#
+# Example: at 60% CPU load, max CPU frequency is capped to 70%
 
 [[curve]]
-temp = 60
-tdp = 15000  # 15W
+load_percent = 0
+throttle_percent = 100
 
 [[curve]]
-temp = 70
-tdp = 10000  # 10W — getting warm
+load_percent = 20
+throttle_percent = 100
 
 [[curve]]
-temp = 80
-tdp = 5000   #  5W — heavy thermal throttle
+load_percent = 40
+throttle_percent = 85
+
+[[curve]]
+load_percent = 60
+throttle_percent = 70
+
+[[curve]]
+load_percent = 80
+throttle_percent = 50
+
+[[curve]]
+load_percent = 95
+throttle_percent = 30
