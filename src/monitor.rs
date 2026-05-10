@@ -5,14 +5,19 @@ use std::sync::{Arc, Mutex};
 
 use crate::power::PowerManager;
 use crate::temp;
+use crate::ui;
 use crate::AppState;
 
-/// Too many consecutive errors → auto-disable to prevent runaway powercfg spawns.
+/// Too many consecutive errors → auto-disable to prevent runaway.
 const MAX_CONSECUTIVE_ERRORS: u32 = 10;
 
 pub fn monitor_loop(state: Arc<Mutex<AppState>>) {
     // Initialize temperature reader (ADL → fallback to load proxy)
     let mut temp_reader = temp::create_reader();
+
+    // Store backend name for UI display
+    let backend = temp_reader.name().to_string();
+    state.lock().unwrap().backend_name = backend.clone();
 
     let mut power = match PowerManager::new() {
         Ok(p) => p,
@@ -28,7 +33,7 @@ pub fn monitor_loop(state: Arc<Mutex<AppState>>) {
 
     log::info!(
         "Monitor loop started — backend: {}, smoothing: {} samples",
-        temp_reader.name(),
+        backend,
         smoothing_size,
     );
 
@@ -62,7 +67,10 @@ pub fn monitor_loop(state: Arc<Mutex<AppState>>) {
                 s.error_count += 1;
                 if s.error_count >= MAX_CONSECUTIVE_ERRORS {
                     s.enabled = false;
-                    log::error!("{} consecutive errors — auto-disabled", MAX_CONSECUTIVE_ERRORS);
+                    log::error!(
+                        "{} consecutive errors — auto-disabled",
+                        MAX_CONSECUTIVE_ERRORS
+                    );
                 }
                 continue;
             }
@@ -88,15 +96,9 @@ pub fn monitor_loop(state: Arc<Mutex<AppState>>) {
         // 4. Apply hysteresis — skip if change is too small
         let current = power.current_throttle();
         let diff = (target_throttle as i16 - current as i16).unsigned_abs() as u8;
-
-        if diff >= hysteresis {
+        let applied_throttle = if diff >= hysteresis {
             match power.set_max_processor_percent(target_throttle) {
-                Ok(()) => {
-                    let mut s = state.lock().unwrap();
-                    s.cpu_temp = smoothed_temp;
-                    s.throttle_percent = target_throttle;
-                    s.error_count = 0;
-                }
+                Ok(()) => target_throttle,
                 Err(e) => {
                     log::error!("Throttle failed: {e}");
                     let mut s = state.lock().unwrap();
@@ -109,21 +111,32 @@ pub fn monitor_loop(state: Arc<Mutex<AppState>>) {
                             MAX_CONSECUTIVE_ERRORS
                         );
                     }
+                    // Record even on failure
+                    ui::record_reading(&state, smoothed_temp, current);
+                    continue;
                 }
             }
         } else {
-            // No throttle change, just update temp reading
+            current // no change
+        };
+
+        // 5. Update shared state
+        {
             let mut s = state.lock().unwrap();
             s.cpu_temp = smoothed_temp;
+            s.throttle_percent = applied_throttle;
             s.error_count = 0;
         }
+
+        // 6. Record for UI history chart
+        ui::record_reading(&state, smoothed_temp, applied_throttle);
 
         log::debug!(
             "Temp: {:.1}°C (raw: {:.1}°C) | Throttle: {}% → {}% (diff={}, hyst={}) [{}]",
             smoothed_temp,
             raw_temp,
             current,
-            target_throttle,
+            applied_throttle,
             diff,
             hysteresis,
             reading.source,

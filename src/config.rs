@@ -86,14 +86,12 @@ impl Default for Config {
             temp_smoothing: default_temp_smoothing(),
             curve: vec![
                 CurvePoint { temp_c: 40, throttle_pct: 100 },
-                CurvePoint { temp_c: 55, throttle_pct: 100 },
-                CurvePoint { temp_c: 60, throttle_pct: 95 },
-                CurvePoint { temp_c: 65, throttle_pct: 90 },
-                CurvePoint { temp_c: 70, throttle_pct: 85 },
-                CurvePoint { temp_c: 75, throttle_pct: 75 },
-                CurvePoint { temp_c: 80, throttle_pct: 65 },
-                CurvePoint { temp_c: 85, throttle_pct: 50 },
-                CurvePoint { temp_c: 90, throttle_pct: 30 },
+                CurvePoint { temp_c: 70, throttle_pct: 100 },
+                CurvePoint { temp_c: 75, throttle_pct: 96 },
+                CurvePoint { temp_c: 80, throttle_pct: 88 },
+                CurvePoint { temp_c: 85, throttle_pct: 75 },
+                CurvePoint { temp_c: 90, throttle_pct: 55 },
+                CurvePoint { temp_c: 95, throttle_pct: 30 },
             ],
             log_enabled: false,
         }
@@ -114,6 +112,16 @@ impl Config {
         let content = toml::to_string_pretty(&config)?;
         std::fs::write(path, &content)?;
         Ok(config)
+    }
+
+    /// Save current config back to disk (used by UI curve editor).
+    pub fn save_curve(
+        path: &Path,
+        config: &Config,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let content = toml::to_string_pretty(config)?;
+        std::fs::write(path, &content)?;
+        Ok(())
     }
 
     /// Linearly interpolate the curve to find throttle % for a given temperature.
@@ -157,16 +165,16 @@ mod tests {
     #[test]
     fn test_temp_interpolation() {
         let config = Config::default();
-        // Below first point
+        // Below first point → first point value
         assert_eq!(config.get_throttle_for_temp(30.0), 100);
-        // At a point
-        assert_eq!(config.get_throttle_for_temp(60.0), 95);
-        // Between points (60→95, 65→90): at 62.5°C → 92.5% → 93
-        assert_eq!(config.get_throttle_for_temp(62.5), 93);
+        // At a point: 70°C → 100%
+        assert_eq!(config.get_throttle_for_temp(70.0), 100);
+        // Between points: 77.5°C → halfway between 96 and 88 = 92
+        assert_eq!(config.get_throttle_for_temp(77.5), 92);
         // Above last point
-        assert_eq!(config.get_throttle_for_temp(95.0), 30);
-        // Critical point
-        assert_eq!(config.get_throttle_for_temp(90.0), 30);
+        assert_eq!(config.get_throttle_for_temp(96.0), 30);
+        // Critical point: 90°C → 55%
+        assert_eq!(config.get_throttle_for_temp(90.0), 55);
     }
 
     #[test]

@@ -9,10 +9,14 @@ mod monitor;
 mod power;
 mod temp;
 mod tray;
+mod ui;
 
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use config::Config;
+use ui::TempRecord;
 
 pub struct AppState {
     pub enabled: bool,
@@ -20,6 +24,10 @@ pub struct AppState {
     pub throttle_percent: u8,
     pub config: Config,
     pub error_count: u32,
+    pub temp_history: VecDeque<TempRecord>,
+    pub start_time: std::time::Instant,
+    pub backend_name: String,
+    pub settings_open: AtomicBool,
 }
 
 fn main() {
@@ -62,6 +70,10 @@ fn main() {
         throttle_percent: 100,
         config,
         error_count: 0,
+        temp_history: VecDeque::new(),
+        start_time: std::time::Instant::now(),
+        backend_name: String::new(),
+        settings_open: AtomicBool::new(false),
     }));
 
     // Spawn background monitor thread

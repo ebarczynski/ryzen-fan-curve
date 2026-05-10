@@ -16,6 +16,7 @@ pub fn run_tray(state: Arc<Mutex<AppState>>) {
     let toggle_item = MenuItem::new("Disable", true, None);
     let sep1 = PredefinedMenuItem::separator();
     let edit_config_item = MenuItem::new("Edit Config", true, None);
+    let settings_item = MenuItem::new("⚙ Settings", true, None);
     let reload_item = MenuItem::new("Reload Config", true, None);
     let sep2 = PredefinedMenuItem::separator();
 
@@ -30,6 +31,7 @@ pub fn run_tray(state: Arc<Mutex<AppState>>) {
         &toggle_item,
         &sep1,
         &edit_config_item,
+        &settings_item,
         &reload_item,
         &sep2,
         &autostart_item,
@@ -116,6 +118,10 @@ pub fn run_tray(state: Arc<Mutex<AppState>>) {
                         .arg(&config_path)
                         .spawn();
                 });
+            }
+
+            Ok(event) if event.id == settings_item.id() => {
+                crate::ui::open_settings(state.clone());
             }
 
             Ok(event) if event.id == autostart_item.id() => {
